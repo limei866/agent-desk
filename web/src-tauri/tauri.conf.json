@@ -3,7 +3,25 @@
   "productName": "Agent Desk",
   "version": "0.1.0",
   "identifier": "local.agentdesk.desktop",
-  "build": {"frontendDist": "../dist", "beforeBuildCommand": "npm run build"},
-  "app": {"windows": [], "security": {"csp":"default-src 'self'; object-src 'none'; frame-ancestors 'none'"}},
-  "bundle": {"active": false}
+  "build": {
+    "frontendDist": "../dist",
+    "beforeBuildCommand": "npm run build"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; object-src 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "icon": ["icons/icon.ico"],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["SimpChinese", "English"]
+      }
+    }
+  }
 }

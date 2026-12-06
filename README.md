@@ -51,7 +51,14 @@
 
 ## React 桌面界面
 
-双击「Start Agent Desk React.cmd」。启动器优先打开本地构建的 Tauri，缺少该构建时使用独立的 Edge 应用窗口。React 和原版桌面入口共用房间数据库，切换前关闭正在使用的实例。React 提供房间、成员邀请、成员权限、负责人任务、讨论、验证、共享记忆和执行记录界面。新版顶栏的「工作树」支持新建工作树会话、查看差异、提交更改及验证合并。已有 DSH 会话列表和 WorkBuddy 本地助理同步可从原版入口操作。
+双击 `Start Agent Desk React.cmd`。启动器优先打开本地构建的 Tauri，缺少该构建时使用独立的 Edge 应用窗口。React 和原版桌面入口共用房间数据库，切换前关闭正在使用的实例。
+
+新版界面特性：
+
+- **实时事件流（SSE）**：通过本机 `/api/events` 实时推送流式回复、任务状态和审批更新，无需高频轮询。
+- **代码审查与交付**：聊天正文支持 Markdown、代码块高亮与一键复制；收拢成果、工作树差异与执行记录支持按文件折叠的彩色 Diff 视图。
+- **工作树生命周期与远端联动**：支持配置项目级「工作树初始化」命令（新建独立工作树时自动执行）、一键清理计划临时工作树与分支、内置工作区快捷终端、以及推送分支并生成 GitHub / GitLab PR 链接。
+- **Agent 体检与多平台生态**：侧栏「Agent 体检」可一键检测 Codex、Claude Code、DeepSeek（Desktop / Headless）、WorkBuddy、Trae、Antigravity 与通用 ACP 运行时的安装和登录状态，并支持配置自定义 ACP 命令。
 
 从源码重建 React 资源
 
@@ -59,7 +66,9 @@
     npm ci
     npm run build
 
-构建 Windows Tauri 需要 Rust、支持 MSVC 的 C++ 编译器、Windows SDK 及 WebView2。构建好后将 `agent-desk.exe` 复制为 `web/AgentDesk.exe`。启动器会传入项目目录，在本机启动 Python 后端。
+Windows 便携版与安装包打包说明见 `packaging/RELEASE.md`（支持一键生成便携 ZIP、内嵌便携 Python 及 NSIS 安装/卸载包）。
+
+构建 Windows Tauri 外壳需要 Rust、支持 MSVC 的 C++ 编译器、Windows SDK 及 WebView2。构建好后将 `agent-desk.exe` 复制为 `web/AgentDesk.exe`。
 
     cargo build --release --locked --manifest-path src-tauri/Cargo.toml
 
