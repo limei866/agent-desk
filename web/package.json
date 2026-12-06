@@ -1,0 +1,1 @@
+{"name":"agent-desk-ui","private":true,"type":"module","scripts":{"build":"vite build"},"dependencies":{"react":"19.2.1","react-dom":"19.2.1"},"devDependencies":{"vite":"7.2.2"}}

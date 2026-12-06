@@ -1,0 +1,4 @@
+- insert:
+    - id: agent-desk-bridge
+      name: '@local/agent-desk-bridge'
+      config: {}

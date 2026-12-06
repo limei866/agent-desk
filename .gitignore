@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Local runtime data & temp dirs
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.tmp*
+application.lock
+bridge.json
+
+# Frontend & Tauri build artifacts
+web/node_modules/
+web/dist/
+web/AgentDesk.exe
+web/src-tauri/target/
+web/src-tauri/gen/
+
+# Packaging outputs
+dist/
+build/
+release/
+*.zip
+*.msi
+*.exe
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

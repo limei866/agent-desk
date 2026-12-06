@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Agent Desk 桥接",
+    "description": "让 Agent Desk 桌面应用接入正在运行的 DeepSeek Harness：列出并绑定原生会话、发送消息、实时同步回复与工具事件、切换权限预设、处理审批。",
+    "detail": "docs/DETAIL.md"
+  }
+}

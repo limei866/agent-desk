@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Agent Desk bridge",
+    "description": "Lets the Agent Desk desktop app attach to this running DeepSeek Harness: list and bind native sessions, send prompts, stream replies and tool events, switch permission presets, and answer approvals.",
+    "detail": "docs/DETAIL.md"
+  }
+}
