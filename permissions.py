@@ -6,18 +6,22 @@ CONNECTIONS = {"DSH Desktop": "desktop", "DSH Headless": "headless"}
 
 
 def default_approval(provider, mode):
-    if provider in ("deepseek", "workbuddy", "antigravity") or mode == "danger-full-access":
+    if provider in ("deepseek", "workbuddy", "antigravity", "claude", "acp") or mode == "danger-full-access":
         return "never"
     return "on-request"
 
 
 def validate(provider, mode, approval, connection="headless"):
-    if provider not in ("codex", "deepseek", "workbuddy", "trae", "antigravity") or mode not in MODES.values():
+    if provider not in ("codex", "claude", "deepseek", "workbuddy", "trae", "antigravity", "acp") or mode not in MODES.values():
         raise ValueError("无法识别该成员的原生权限档位。")
     if provider == "workbuddy" and (mode == "danger-full-access" or approval != "never" or connection != "headless"):
         raise ValueError("WorkBuddy Code 支持只读或文件编辑，无交互审批。")
     if provider == "antigravity" and (mode == "danger-full-access" or approval != "never" or connection != "headless"):
         raise ValueError("Antigravity CLI 支持规划或工作区编辑，额外授权由原生 CLI 策略处理。")
+    if provider == "claude" and (approval != "never" or connection != "headless"):
+        raise ValueError("Claude Code 通过原生权限模式控制读写，仅支持独立 CLI 会话且不请求额外授权。")
+    if provider == "acp" and (approval != "never" or connection != "headless"):
+        raise ValueError("ACP Agent 通过原生运行时处理权限，仅支持独立 CLI 会话且不请求额外授权。")
     if provider == "trae" and connection != "headless":
         raise ValueError("Trae 当前使用独立 CLI 会话。")
     if connection not in CONNECTIONS.values():

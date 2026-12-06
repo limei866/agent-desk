@@ -54,8 +54,26 @@ def _app_server_models(cwd, settings, provider):
         process.close()
 
 
+_DEEPSEEK_HEADLESS_DEFAULTS = (
+    {"value": "deepseek-flash", "label": "DeepSeek Flash", "default": True},
+    {"value": "deepseek-chat", "label": "DeepSeek Chat", "default": False},
+    {"value": "deepseek-reasoner", "label": "DeepSeek Reasoner", "default": False},
+)
+
+_CLAUDE_MODELS = (
+    {"value": "sonnet", "label": "Claude Sonnet", "default": True},
+    {"value": "opus", "label": "Claude Opus", "default": False},
+    {"value": "haiku", "label": "Claude Haiku", "default": False},
+)
+
+
 def _deepseek_models(connection, settings):
-    catalog = bridge.Client().models(timeout=8)
+    try:
+        catalog = bridge.Client().models(timeout=8)
+    except bridge.BridgeError:
+        if connection == "headless":
+            return [dict(item) for item in _DEEPSEEK_HEADLESS_DEFAULTS], "DeepSeek Headless (默认列表)"
+        raise
     route = settings.get("dsh_route", "deepseek-account")
     default = catalog.get("default") or {}
     available = catalog.get("routableProviders")
@@ -72,7 +90,7 @@ def _deepseek_models(connection, settings):
             label = model.get("name") or native_id
             items.append({"value": value, "label": label, "group": group.get("name") or provider,
                           "default": provider == default.get("provider") and native_id == default.get("model")})
-    return items
+    return items, "DeepSeek Harness"
 
 
 def _workbuddy_models(cwd):
@@ -114,15 +132,29 @@ def _antigravity_models(cwd):
     return options
 
 
+def _claude_models():
+    agents.claude_command()
+    return [dict(item) for item in _CLAUDE_MODELS]
+
+
+def _acp_models(settings):
+    agents.acp_command(settings)
+    return []
+
+
 def discover(provider, connection, cwd, settings):
     if provider in ("codex", "trae"):
         return _app_server_models(cwd, settings, provider), f"{agents.PROVIDERS[provider]} App Server"
+    if provider == "claude":
+        return _claude_models(), "Claude Code CLI"
     if provider == "antigravity":
         return _antigravity_models(cwd), "Antigravity CLI"
     if provider == "deepseek":
-        return _deepseek_models(connection, settings), "DeepSeek Harness"
+        return _deepseek_models(connection, settings)
     if provider == "workbuddy":
         return _workbuddy_models(cwd), "WorkBuddy Code CLI"
+    if provider == "acp":
+        return _acp_models(settings), "ACP Runtime"
     raise ValueError("该成员没有可用的模型目录。")
 
 
@@ -133,7 +165,10 @@ class Catalog:
         self.jobs = {}
 
     def poll(self, provider, connection, cwd, settings, refresh=False):
-        key = (provider, connection, str(cwd), settings.get("dsh_route"), settings.get("codex_proxy"))
+        acp = settings.get("acp_command")
+        if isinstance(acp, list):
+            acp = tuple(acp)
+        key = (provider, connection, str(cwd), settings.get("dsh_route"), settings.get("codex_proxy"), acp)
         future, started = self.jobs.get(key, (None, 0))
         now = time.monotonic()
         if future is None or (future.done() and (refresh or now - started > 300)):

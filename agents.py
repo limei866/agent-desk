@@ -1,9 +1,10 @@
-"""Adapters for Codex App Server and DeepSeek Harness headless sessions."""
+"""Adapters for Codex, Claude Code, DeepSeek Harness, WorkBuddy, Trae, Antigravity and ACP sessions."""
 
 import json
 import difflib
 import os
 import queue
+import shlex
 import shutil
 import subprocess
 import threading
@@ -17,8 +18,15 @@ from usage_stats import measure
 
 
 HIDE = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-PROVIDERS = {"codex": "Codex", "deepseek": "DeepSeek", "workbuddy": "WorkBuddy",
-             "trae": "Trae", "antigravity": "Antigravity"}
+PROVIDERS = {
+    "codex": "Codex",
+    "claude": "Claude Code",
+    "deepseek": "DeepSeek",
+    "workbuddy": "WorkBuddy",
+    "trae": "Trae",
+    "antigravity": "Antigravity",
+    "acp": "ACP Agent",
+}
 TIMEOUT = 1800
 
 
@@ -890,10 +898,329 @@ def native_cli(provider):
 
 
 def login_native_cli(provider, cwd):
+    if provider == "claude":
+        login_claude(cwd)
+        return
+    if provider == "workbuddy":
+        login_workbuddy()
+        return
     command = [native_cli(provider)]
     if provider == "trae":
         command.append("login")
     subprocess.Popen(command, cwd=cwd, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+
+
+def claude_command():
+    candidate = (os.environ.get("AGENT_DESK_CLAUDE") or "").strip()
+    if candidate:
+        return [candidate]
+    binary = shutil.which("claude.exe") or shutil.which("claude")
+    if binary:
+        return [binary]
+    roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
+    for path in (
+        roaming / "npm/claude.cmd",
+        Path.home() / ".local/bin/claude.exe",
+        Path.home() / ".local/bin/claude",
+    ):
+        if path.is_file():
+            return [str(path)]
+    raise RuntimeError(
+        "找不到 Claude Code CLI。请安装 Claude Code（npm install -g @anthropic-ai/claude-code），或设置 AGENT_DESK_CLAUDE 指定路径。"
+    )
+
+
+def login_claude(cwd=None):
+    subprocess.Popen([*claude_command(), "/login"], cwd=cwd or Path.home(),
+                     creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+
+
+_CLAUDE_AUTH_MARKERS = ("authentication", "unauthorized", "not logged in", "invalid api key", "/login", "oauth")
+
+
+class ClaudeCode:
+    @staticmethod
+    def run(job, emit, control):
+        if job.get("review") or job["mode"] == "read-only":
+            perm_mode = "plan"
+        elif job["mode"] == "danger-full-access":
+            perm_mode = "bypassPermissions"
+        else:
+            perm_mode = "acceptEdits"
+        cmd = [*claude_command(), "-p", "--verbose", "--output-format", "stream-json",
+               "--permission-mode", perm_mode]
+        if job.get("native_id"):
+            cmd.extend(["--resume", job["native_id"]])
+        if job.get("model"):
+            cmd.extend(["--model", job["model"]])
+        proc = Process(cmd, job["cwd"])
+        deadline = time.monotonic() + TIMEOUT
+        session = job.get("native_id")
+        accepted = False
+        calls = {}
+        answer = ""
+        completed = False
+        try:
+            proc.child.stdin.write(job["prompt"])
+            proc.child.stdin.close()
+            while time.monotonic() < deadline:
+                if control.cancel.is_set():
+                    raise Cancelled("Claude Code 已停止。")
+                try:
+                    event = proc.events.get(timeout=0.15)
+                except queue.Empty:
+                    continue
+                if event is None:
+                    detail = proc.diagnostics()
+                    if detail and any(marker in detail.lower() for marker in _CLAUDE_AUTH_MARKERS):
+                        raise RuntimeError("Claude Code 需要登录或配置授权。请运行 claude /login，或设置 ANTHROPIC_API_KEY。")
+                    raise RuntimeError(detail or "Claude Code 未返回完成回执，请检查 CLI 登录和网络。")
+                if event.get("session_id"):
+                    session = event["session_id"]
+                kind = event.get("type")
+                if kind == "system":
+                    if event.get("subtype") == "init" and session:
+                        emit("session", session)
+                        if not accepted:
+                            accepted = True
+                            emit("accepted", job["run_id"])
+                elif kind in ("assistant", "user"):
+                    blocks = (event.get("message") or {}).get("content") or []
+                    text_parts = []
+                    for block in blocks:
+                        if not isinstance(block, dict):
+                            continue
+                        btype = block.get("type")
+                        if btype == "tool_use":
+                            ident = block.get("id") or f"tool-{len(calls)}"
+                            calls[ident] = block
+                            name = block.get("name") or "工具"
+                            inp = block.get("input") or {}
+                            target = inp.get("file_path") or inp.get("path") or inp.get("command") or ""
+                            label = f"{name} {target}".strip()[:200] if target else name
+                            emit("command", {"id": ident, "name": label, "status": "running"})
+                        elif btype == "tool_result":
+                            ident = block.get("tool_use_id") or ""
+                            call = calls.pop(ident, {})
+                            content = block.get("content", "")
+                            if isinstance(content, list):
+                                content = "\n".join(x.get("text", "") for x in content if isinstance(x, dict))
+                            output = str(content).strip()
+                            failed = bool(block.get("is_error"))
+                            emit("command", {"id": ident, "output": output[:12000],
+                                             "status": "failed" if failed else "completed"})
+                            if not failed and call.get("name") in ("Write", "Edit"):
+                                change = workbuddy_change(job["cwd"], call, output)
+                                if change:
+                                    emit("files", [change])
+                        elif kind == "assistant" and btype == "text":
+                            chunk = block.get("text", "")
+                            if chunk:
+                                text_parts.append(chunk)
+                    if text_parts:
+                        answer = "\n\n".join(text_parts)
+                        low = answer.lower()
+                        if not any(marker in low for marker in _CLAUDE_AUTH_MARKERS):
+                            emit("text", answer)
+                elif kind == "result":
+                    usage = measure(event.get("usage"), usd=event.get("total_cost_usd"))
+                    if usage:
+                        emit("usage", usage)
+                    if event.get("is_error") or (event.get("subtype") and event.get("subtype") != "success"):
+                        raw_error = event.get("errors") or event.get("result") or answer or "执行失败"
+                        if isinstance(raw_error, list):
+                            error = "; ".join(str(item) for item in raw_error if item) or "执行失败"
+                        else:
+                            error = str(raw_error)
+                        if any(marker in error.lower() for marker in _CLAUDE_AUTH_MARKERS):
+                            raise RuntimeError("Claude Code 需要登录或配置授权。请运行 claude /login，或设置 ANTHROPIC_API_KEY。")
+                        raise RuntimeError(error[:800])
+                    final_text = event.get("result") or answer
+                    if session:
+                        emit("session", session)
+                    if not accepted:
+                        accepted = True
+                        emit("accepted", job["run_id"])
+                    if final_text:
+                        emit("text", final_text)
+                    completed = True
+                    return
+            raise RuntimeError("Claude Code 响应超时。")
+        finally:
+            if not completed:
+                proc.stop()
+            proc.close()
+
+
+def acp_command(settings=None):
+    raw = (settings or {}).get("acp_command") or os.environ.get("AGENT_DESK_ACP")
+    if isinstance(raw, (list, tuple)):
+        parts = [str(item).strip() for item in raw if str(item).strip()]
+    elif isinstance(raw, str) and raw.strip():
+        parts = [
+            tok[1:-1] if len(tok) >= 2 and tok[0] == tok[-1] and tok[0] in ('"', "'") else tok
+            for tok in shlex.split(raw.strip(), posix=False)
+        ]
+    else:
+        parts = []
+    if not parts:
+        raise RuntimeError("未配置 ACP Agent 命令。请在「连接设置」填写 ACP 启动命令，或设置环境变量 AGENT_DESK_ACP。")
+    return parts
+
+
+def _acp_text(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, dict):
+        if content.get("type") == "content" and isinstance(content.get("content"), dict):
+            return _acp_text(content["content"])
+        if content.get("type", "text") == "text":
+            return str(content.get("text") or "")
+        return ""
+    if isinstance(content, list):
+        return "".join(_acp_text(item) for item in content)
+    return ""
+
+
+class ACP:
+    @staticmethod
+    def run(job, emit, control):
+        process = Process(acp_command(job.get("settings")), job["cwd"])
+        phase = 0
+        request_id = 0
+        requests = {}
+        session_id = job.get("native_id")
+        fragments = []
+        cancel_at = None
+        deadline = time.monotonic() + TIMEOUT
+
+        def request(method, params):
+            nonlocal request_id
+            request_id += 1
+            requests[request_id] = method
+            process.send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
+            return request_id
+
+        def notify(method, params):
+            process.send({"jsonrpc": "2.0", "method": method, "params": params})
+
+        def handle_server_request(ident, method, params):
+            if method == "session/request_permission":
+                options = params.get("options") or []
+                writable = not job.get("review") and job["mode"] in ("workspace-write", "danger-full-access")
+                preferred = ("allow_once", "allow_always") if writable else ("reject_once", "reject_always")
+                chosen = next((opt for kind in preferred for opt in options
+                               if isinstance(opt, dict) and opt.get("kind") == kind and opt.get("optionId")), None)
+                outcome = {"outcome": "selected", "optionId": chosen["optionId"]} if chosen else {"outcome": "cancelled"}
+                process.send({"jsonrpc": "2.0", "id": ident, "result": {"outcome": outcome}})
+                return
+            process.send({"jsonrpc": "2.0", "id": ident,
+                          "error": {"code": -32601, "message": "Agent Desk does not support this method"}})
+
+        try:
+            request("initialize", {
+                "protocolVersion": 1,
+                "clientCapabilities": {},
+                "clientInfo": {"name": "agent-desk", "title": "Agent Desk", "version": "0.1.0"},
+            })
+            while time.monotonic() < deadline:
+                if control.cancel.is_set():
+                    if phase < 2:
+                        raise Cancelled("ACP Agent 已停止。")
+                    if cancel_at is None and session_id:
+                        notify("session/cancel", {"sessionId": session_id})
+                        cancel_at = time.monotonic()
+                    if cancel_at is not None and time.monotonic() - cancel_at > 5:
+                        raise Cancelled("ACP Agent 已停止。")
+                try:
+                    event = process.events.get(timeout=0.12)
+                except queue.Empty:
+                    continue
+                if event is None:
+                    if control.cancel.is_set():
+                        raise Cancelled("ACP Agent 已停止。")
+                    detail = process.diagnostics()
+                    raise RuntimeError(detail or "ACP Agent 在回合完成前退出。")
+                method = event.get("method")
+                params = event.get("params") or {}
+                ident = event.get("id")
+                if not method and ident is not None:
+                    response_to = requests.pop(ident, None)
+                    if response_to is None:
+                        continue
+                    if "error" in event:
+                        if control.cancel.is_set():
+                            raise Cancelled("ACP Agent 已停止。")
+                        raise RuntimeError(_err(event["error"]))
+                    result = event.get("result") or {}
+                    if response_to == "initialize":
+                        phase = 1
+                        if session_id:
+                            request("session/load", {"sessionId": session_id, "cwd": job["cwd"], "mcpServers": []})
+                        else:
+                            request("session/new", {"cwd": job["cwd"], "mcpServers": []})
+                    elif response_to in ("session/new", "session/load"):
+                        if isinstance(result, dict) and result.get("sessionId"):
+                            session_id = result["sessionId"]
+                        if not session_id:
+                            raise RuntimeError("ACP Agent 未返回有效 sessionId。")
+                        emit("session", session_id)
+                        phase = 2
+                        request("session/prompt", {
+                            "sessionId": session_id,
+                            "prompt": [{"type": "text", "text": job["prompt"]}],
+                        })
+                        emit("accepted", job["run_id"])
+                    elif response_to == "session/prompt":
+                        phase = 4
+                        if control.cancel.is_set():
+                            raise Cancelled("ACP Agent 已停止。")
+                        if isinstance(result, dict):
+                            if result.get("stopReason") == "cancelled":
+                                raise Cancelled("ACP Agent 回合已取消。")
+                            usage = measure(result.get("usage"))
+                            if usage:
+                                emit("usage", usage)
+                        return
+                    continue
+                if method is None:
+                    continue
+                if ident is not None:
+                    handle_server_request(ident, method, params)
+                    continue
+                if method == "session/update":
+                    if params.get("sessionId") and session_id and params["sessionId"] != session_id:
+                        continue
+                    update = params.get("update") or {}
+                    kind = update.get("sessionUpdate") or update.get("type")
+                    if kind == "agent_message_chunk":
+                        chunk = _acp_text(update.get("content")) if "content" in update else str(update.get("text") or "")
+                        if chunk:
+                            fragments.append(chunk)
+                            emit("text", "".join(fragments))
+                    elif kind in ("tool_call", "tool_call_update"):
+                        call_id = str(update.get("toolCallId") or update.get("id") or "")
+                        if not call_id:
+                            continue
+                        cmd = {"id": call_id}
+                        title = update.get("title") or update.get("name")
+                        if title:
+                            cmd["name"] = str(title)
+                        status = update.get("status") or ("running" if kind == "tool_call" else "")
+                        if status:
+                            cmd["status"] = {"in_progress": "running", "pending": "running"}.get(status, status)
+                        output = _acp_text(update.get("content")) if "content" in update else ""
+                        if not output and update.get("rawOutput") is not None:
+                            raw = update["rawOutput"]
+                            output = raw if isinstance(raw, str) else json.dumps(raw, ensure_ascii=False)
+                        if output:
+                            cmd["output"] = output[:12000]
+                        emit("command", cmd)
+            raise RuntimeError("ACP Agent 回合超时。")
+        finally:
+            if phase < 4:
+                process.stop()
+            process.close()
 
 
 class Trae(Codex):
@@ -986,5 +1313,104 @@ class Antigravity:
             proc.close()
 
 
-ADAPTERS = {"workbuddy": WorkBuddy, "codex": Codex, "deepseek": DeepSeek,
-            "deepseek_desktop": DeepSeekDesktop, "trae": Trae, "antigravity": Antigravity}
+def _probe_binary(provider, settings):
+    if provider == "codex":
+        return codex_command()[0]
+    if provider == "claude":
+        return claude_command()[0]
+    if provider == "workbuddy":
+        cmd = workbuddy_command()
+        return cmd[1] if len(cmd) > 1 else cmd[0]
+    if provider in ("trae", "antigravity"):
+        return native_cli(provider)
+    raise RuntimeError("未知提供商。")
+
+
+def diagnose_agents(settings=None):
+    settings = settings or {}
+    login_hints = {
+        "claude": "若未登录请运行 claude /login 或配置 ANTHROPIC_API_KEY。",
+        "workbuddy": "若未登录请点击登录 WorkBuddy 完成授权。",
+        "trae": "若未登录请运行 traecli login。",
+        "antigravity": "若未登录请运行 agy 完成登录。",
+    }
+    report = []
+    for provider in ("codex", "claude", "deepseek", "workbuddy", "trae", "antigravity", "acp"):
+        label = PROVIDERS[provider]
+        if provider == "deepseek":
+            try:
+                dsh_bin = dsh_command()[0]
+                dsh_err = ""
+            except RuntimeError as exc:
+                dsh_bin = ""
+                dsh_err = str(exc)
+            bridge_ok = False
+            try:
+                bridge.Client().health()
+                bridge_ok = True
+            except Exception:
+                bridge_ok = False
+            installed = bool(dsh_bin or bridge_ok)
+            if bridge_ok and dsh_bin:
+                status = "DSH Desktop 桥接已连接 · Headless 可用"
+                hint = ""
+            elif bridge_ok:
+                status = "DSH Desktop 桥接已连接"
+                hint = "未检测到 DSH Headless，仅可使用 Desktop 模式。"
+            elif dsh_bin:
+                status = "DSH Headless 可用（Desktop 桥接未连接）"
+                hint = "如需桌面端实时同步，请启动 DSH Desktop 并启用桥接插件。"
+            else:
+                status = "未安装且 Desktop 桥接未连接"
+                hint = dsh_err
+            report.append({
+                "provider": provider, "label": label, "installed": installed, "ready": installed,
+                "binary": dsh_bin or ("bridge" if bridge_ok else ""), "status": status, "hint": hint,
+                "can_login": False,
+            })
+            continue
+        if provider == "acp":
+            try:
+                cmd = acp_command(settings)
+            except RuntimeError as exc:
+                report.append({
+                    "provider": provider, "label": label, "installed": False, "ready": False,
+                    "binary": "", "status": "未配置", "hint": str(exc), "can_login": False,
+                })
+                continue
+            exe = cmd[0]
+            available = Path(exe).is_file() or bool(shutil.which(exe))
+            report.append({
+                "provider": provider, "label": label, "installed": available, "ready": available,
+                "binary": " ".join(cmd),
+                "status": "已配置 ACP 命令" if available else "命令不可用",
+                "hint": "" if available else f"找不到可执行文件：{exe}",
+                "can_login": False,
+            })
+            continue
+        try:
+            binary = _probe_binary(provider, settings)
+            can_login = provider in login_hints
+            report.append({
+                "provider": provider, "label": label, "installed": True, "ready": True,
+                "binary": binary, "status": "已检测到 CLI", "hint": login_hints.get(provider, ""),
+                "can_login": can_login,
+            })
+        except RuntimeError as exc:
+            report.append({
+                "provider": provider, "label": label, "installed": False, "ready": False,
+                "binary": "", "status": "未安装", "hint": str(exc), "can_login": False,
+            })
+    return report
+
+
+ADAPTERS = {
+    "workbuddy": WorkBuddy,
+    "codex": Codex,
+    "claude": ClaudeCode,
+    "deepseek": DeepSeek,
+    "deepseek_desktop": DeepSeekDesktop,
+    "trae": Trae,
+    "antigravity": Antigravity,
+    "acp": ACP,
+}
