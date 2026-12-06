@@ -1,9 +1,12 @@
 """Create separate Git worktrees and verify merges away from the source checkout."""
 import os
+import re
 import subprocess
+import sys
 import tempfile
 import uuid
 from pathlib import Path
+from urllib.parse import quote, urlparse
 
 
 def git(cwd, *args, check=True):
@@ -110,3 +113,130 @@ def verified_merge(tree, run_checks, *, cancelled=lambda: False):
             return final
         finally:
             git(source, "worktree", "remove", "--force", str(candidate))
+
+
+def _run_shell(cwd, command, timeout):
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    proc = subprocess.Popen(
+        command, shell=True, cwd=str(cwd), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        encoding="utf-8", errors="replace", creationflags=flags,
+    )
+    try:
+        out, _ = proc.communicate(timeout=timeout)
+        return proc.returncode, out or "", False
+    except subprocess.TimeoutExpired:
+        if sys.platform == "win32":
+            try:
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], timeout=5,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        if proc.poll() is None:
+            proc.kill()
+        try:
+            out, _ = proc.communicate(timeout=2)
+        except subprocess.TimeoutExpired:
+            out = ""
+        return 124, out or "", True
+
+
+def run_setup(cwd, command, timeout=180):
+    if not isinstance(command, str) or not command.strip():
+        return ""
+    code, out, timed_out = _run_shell(cwd, command.strip(), timeout)
+    tail = out.strip()[-3000:]
+    if timed_out:
+        raise ValueError(f"工作树初始化命令超时（{timeout}s）。" + (f"\n{tail}" if tail else ""))
+    if code:
+        raise ValueError(f"工作树初始化命令失败（退出码 {code}）。" + (f"\n{tail}" if tail else ""))
+    return out
+
+
+def _build_pr_url(remote_url, branch):
+    if not remote_url or not branch:
+        return ""
+    url = remote_url.strip()
+    host = path = ""
+    if "://" in url:
+        parsed = urlparse(url)
+        if parsed.scheme in ("http", "https", "ssh"):
+            host = (parsed.hostname or "").lower()
+            path = parsed.path
+    else:
+        match = re.match(r"^[^@\s/:]+@([^:\s/]+):(.+)$", url)
+        if match:
+            host = match.group(1).lower()
+            path = match.group(2)
+    path = path.strip("/")
+    if path.endswith(".git"):
+        path = path[:-4]
+    if not host or not path:
+        return ""
+    encoded = quote(branch, safe="/")
+    if host == "github.com":
+        return f"https://github.com/{path}/compare/{encoded}?expand=1"
+    if host == "gitlab.com":
+        return f"https://gitlab.com/{path}/-/merge_requests/new?merge_request[source_branch]={encoded}"
+    return ""
+
+
+def remote_info(cwd):
+    empty = {"is_git": False, "branch": "", "remote_url": "", "pr_url": "", "dirty": False, "ahead": 0, "behind": 0}
+    try:
+        top = git(cwd, "rev-parse", "--show-toplevel", check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return empty
+    if top.returncode != 0:
+        return empty
+    root = top.stdout.strip()
+    branch_proc = git(root, "symbolic-ref", "--short", "HEAD", check=False)
+    branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else ""
+    remote_proc = git(root, "remote", "get-url", "origin", check=False)
+    remote_url = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
+    status_proc = git(root, "status", "--porcelain", "--untracked-files=normal", check=False)
+    dirty = bool(status_proc.stdout.strip()) if status_proc.returncode == 0 else False
+    ahead = behind = 0
+    upstream = git(root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", check=False)
+    if upstream.returncode == 0:
+        counts = git(root, "rev-list", "--left-right", "--count", "HEAD...@{u}", check=False)
+        if counts.returncode == 0:
+            parts = counts.stdout.strip().split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                ahead, behind = int(parts[0]), int(parts[1])
+    return {
+        "is_git": True,
+        "branch": branch,
+        "remote_url": remote_url,
+        "pr_url": _build_pr_url(remote_url, branch),
+        "dirty": dirty,
+        "ahead": ahead,
+        "behind": behind,
+    }
+
+
+def push_branch(cwd, branch=None, remote="origin"):
+    root = Path(output(cwd, "rev-parse", "--show-toplevel")).resolve()
+    target_branch = branch.strip() if isinstance(branch, str) and branch.strip() else output(root, "symbolic-ref", "--short", "HEAD")
+    remote_name = remote.strip() if isinstance(remote, str) and remote.strip() else "origin"
+    proc = git(root, "push", "-u", remote_name, target_branch)
+    remote_proc = git(root, "remote", "get-url", remote_name, check=False)
+    remote_url = remote_proc.stdout.strip() if remote_proc.returncode == 0 else ""
+    return {
+        "branch": target_branch,
+        "output": proc.stdout.strip()[-4500:],
+        "pr_url": _build_pr_url(remote_url, target_branch),
+    }
+
+
+def run_terminal_command(cwd, command, timeout=60):
+    if not isinstance(command, str) or not command.strip() or len(command.strip()) > 1000:
+        raise ValueError("请输入有效的命令（1–1000 字符）。")
+    folder = Path(cwd)
+    if not folder.is_dir():
+        raise ValueError("工作目录不存在。")
+    cmd = command.strip()
+    code, out, timed_out = _run_shell(folder, cmd, timeout)
+    if timed_out:
+        out = (out.rstrip() + f"\n[命令执行超时（{timeout}s）]").lstrip()
+    return {"command": cmd, "cwd": str(folder), "exit": code, "output": out[-16000:]}

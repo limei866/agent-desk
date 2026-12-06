@@ -221,6 +221,20 @@ class Store:
             self.db.execute("INSERT OR REPLACE INTO project_checks(project,rules) VALUES (?,?)",
                             (project, json.dumps(rules, ensure_ascii=False)))
 
+    def project_setup_command(self, project):
+        return self.settings().get(f"project-setup:{project}", "")
+
+    def set_project_setup_command(self, project, command):
+        if not isinstance(command, str) or len(command.strip()) > 1000:
+            raise ValueError("初始化命令必须是字符串，且不超过 1000 个字符。")
+        key = f"project-setup:{project}"
+        value = command.strip()
+        with self.db:
+            if value:
+                self.db.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))
+            else:
+                self.db.execute("DELETE FROM metadata WHERE key=?", (key,))
+
     def _insert_member(self, room, value):
         member = uid()
         connection = value.get("connection_mode") or "headless"
@@ -413,6 +427,10 @@ class Store:
         if isolate and not lead:
             raise ValueError("请先启用负责人模式。")
         isolation = plan_worktrees.configure(current["cwd"]) if isolate else None
+        if isolation:
+            setup = self.project_setup_command(current["project"])
+            if setup:
+                isolation["setup_command"] = setup
         with self.db:
             meta = {"to": [names[x] for x in recipients], "collaborate": collaborate}
             if isolation:

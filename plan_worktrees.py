@@ -87,6 +87,7 @@ def expected_checkout(tree):
 
 def prepare(tree, inputs, cancelled):
     source, target = Path(tree["source"]), Path(tree["target"])
+    created = False
     with _git_changes:
         if cancelled():
             raise ValueError("工作树准备已取消。")
@@ -99,6 +100,7 @@ def prepare(tree, inputs, cancelled):
                 git_workspace.git(source, "worktree", "add", str(target), tree["branch"])
             else:
                 git_workspace.git(source, "worktree", "add", "-b", tree["branch"], str(target), tree["base"])
+            created = True
         expected_checkout(tree)
         for revision in dict.fromkeys(inputs):
             if cancelled():
@@ -113,6 +115,10 @@ def prepare(tree, inputs, cancelled):
                 if git_workspace.git(target, "rev-parse", "--verify", "--quiet", "MERGE_HEAD", check=False).returncode == 0:
                     git_workspace.git(target, "merge", "--abort")
                 raise ValueError(f"收拢工作树时发生冲突。请检查 {target}。\n{files or merge.stdout[-2000:]}")
+    if created and tree.get("setup_command"):
+        if cancelled():
+            raise ValueError("工作树准备已取消。")
+        git_workspace.run_setup(tree["cwd"], tree["setup_command"])
 
 
 def capture(tree, writable):
@@ -199,3 +205,74 @@ def apply(candidate, cancelled):
             raise ValueError("合并已取消。")
         git_workspace.git(source, "merge", "--ff-only", candidate["head"])
         return candidate["head"]
+
+
+def _inspect_plan_worktrees(config):
+    source = Path(config["source"]).resolve()
+    plan_dir = (source.parent / "Agent Desk Worktrees" / ("plan-" + config["key"])).resolve()
+    branch_prefix = f"agentdesk/plan-{config['key']}/"
+    worktrees = []
+    proc = git_workspace.git(source, "worktree", "list", "--porcelain", check=False)
+    if proc.returncode == 0:
+        blocks, current = [], {}
+        for raw in proc.stdout.splitlines():
+            line = raw.strip()
+            if not line:
+                if current:
+                    blocks.append(current)
+                    current = {}
+                continue
+            key, _, val = line.partition(" ")
+            current[key] = val
+        if current:
+            blocks.append(current)
+        for item in blocks:
+            wt = item.get("worktree")
+            if not wt:
+                continue
+            wt_path = Path(wt).resolve()
+            if wt_path == source:
+                continue
+            branch_ref = item.get("branch", "")
+            if wt_path.is_relative_to(plan_dir) or branch_ref.startswith("refs/heads/" + branch_prefix):
+                worktrees.append(str(wt_path))
+    branches = []
+    br_proc = git_workspace.git(source, "branch", "--format=%(refname:short)", "--list", branch_prefix + "*", check=False)
+    if br_proc.returncode == 0:
+        branches = [line.strip() for line in br_proc.stdout.splitlines() if line.strip()]
+    return source, plan_dir, worktrees, branches
+
+
+def plan_worktrees_info(config):
+    if not config or not config.get("source") or not config.get("key"):
+        return {"worktrees": [], "branches": [], "count": 0}
+    try:
+        _, _, worktrees, branches = _inspect_plan_worktrees(config)
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return {"worktrees": [], "branches": [], "count": 0}
+    return {"worktrees": worktrees, "branches": branches, "count": len(worktrees) + len(branches)}
+
+
+def cleanup_plan(config):
+    if not config or not config.get("source") or not config.get("key"):
+        return {"removed_worktrees": 0, "removed_branches": 0}
+    with _git_changes:
+        source, plan_dir, worktrees, branches = _inspect_plan_worktrees(config)
+        removed_worktrees = 0
+        for path in worktrees:
+            proc = git_workspace.git(source, "worktree", "remove", "--force", path, check=False)
+            if proc.returncode == 0 or not Path(path).exists():
+                removed_worktrees += 1
+        git_workspace.git(source, "worktree", "prune", check=False)
+        _, _, _, remaining_branches = _inspect_plan_worktrees(config)
+        removed_branches = 0
+        for branch in dict.fromkeys([*branches, *remaining_branches]):
+            if git_workspace.git(source, "branch", "-D", branch, check=False).returncode == 0:
+                removed_branches += 1
+        if plan_dir.is_dir():
+            try:
+                if not any(plan_dir.iterdir()):
+                    plan_dir.rmdir()
+            except OSError:
+                pass
+    return {"removed_worktrees": removed_worktrees, "removed_branches": removed_branches}

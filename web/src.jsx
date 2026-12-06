@@ -1,5 +1,6 @@
 import React, {useEffect, useRef, useState} from "react";
 import {createRoot} from "react-dom/client";
+import {DiagnosticsModal, DiffViewer, MarkdownView, TerminalTab} from "./components.jsx";
 import "./style.css";
 
 const token = location.hash.slice(1) || sessionStorage.getItem("desk-token") || "";
@@ -8,8 +9,8 @@ if (location.hash) {
   history.replaceState(null, "", location.pathname);
 }
 const headers = {Authorization: "Bearer " + token, "Content-Type": "application/json"};
-const availableProviders = [["codex","Codex"],["deepseek","DeepSeek"],["workbuddy","WorkBuddy"],
-  ["trae","Trae"],["antigravity","Antigravity"]];
+const defaultProviders = [["codex","Codex"],["claude","Claude Code"],["deepseek","DeepSeek"],["workbuddy","WorkBuddy"],
+  ["trae","Trae"],["antigravity","Antigravity"],["acp","ACP Agent"]];
 const modes = {"read-only":"只读","workspace-write":"工作区可写","danger-full-access":"完全访问"};
 const approvals = {"never":"不请求额外授权","on-request":"按需询问","untrusted":"非信任命令先询问"};
 const labels = {queued:"排队中",running:"执行中",completed:"已完成",failed:"失败",interrupted:"已中断",
@@ -68,7 +69,7 @@ function ModelPicker({room, member, onChange, onLogin}) {
       <small role="status">{catalog.state==="loading"?"正在读取模型列表…":
         catalog.state==="error"?catalog.error:models.length?"来源 "+catalog.source:"当前运行时没有返回模型选项"}</small>
       {catalog.state!=="loading" && <button className="quiet" onClick={()=>setRefresh(n=>n+1)}>刷新模型</button>}
-      {["trae","antigravity"].includes(member.provider) && catalog.state==="error" &&
+      {["trae","antigravity","claude","workbuddy"].includes(member.provider) && catalog.state==="error" &&
         <button className="quiet" onClick={onLogin}>打开 CLI 登录</button>}
     </div>
   </div>;
@@ -95,25 +96,57 @@ function App() {
   const [pickingFolder,setPickingFolder] = useState(false);
   const [title,setTitle] = useState("");
   const [checks,setChecks] = useState("");
+  const [setupCmd,setSetupCmd] = useState("");
   const [budget,setBudget] = useState({rounds:0,tokens:0});
   const [discussion,setDiscussion] = useState("");
   const [memberForm,setMemberForm] = useState(null);
   const [reassign,setReassign] = useState({});
   const [providers,setProviders] = useState(["codex","deepseek"]);
+  const [liveStatus,setLiveStatus] = useState("connecting");
   const end = useRef(null);
   const active = data.room;
   const members = data.members || [];
+  const availableProviders = data.providers?.length ? data.providers : defaultProviders;
   useEffect(() => {
-    let live=true;
+    let live = true;
+    let pendingTimer = null;
+    let inflight = false;
+    let queued = false;
     const poll = async () => {
+      if (!live) return;
+      if (inflight) { queued = true; return; }
+      inflight = true;
       try {
-        const next=await request("/api/state?room="+encodeURIComponent(room)+(showArchived?"&archived=1":""));
+        const next = await request("/api/state?room="+encodeURIComponent(room)+(showArchived?"&archived=1":""));
         if (live) setData(next);
-      } catch(err) { if(live) setError(err.message); }
+      } catch(err) {
+        if (live) setError(err.message);
+      } finally {
+        inflight = false;
+        if (live && queued) { queued = false; poll(); }
+      }
+    };
+    const schedulePoll = () => {
+      if (pendingTimer) return;
+      pendingTimer = setTimeout(() => { pendingTimer = null; poll(); }, 60);
     };
     poll();
-    const timer=setInterval(poll,850);
-    return () => {live=false;clearInterval(timer);};
+    let es = null;
+    if (typeof EventSource !== "undefined" && token) {
+      es = new EventSource("/api/events?token=" + encodeURIComponent(token));
+      es.addEventListener("ready", () => { if (live) setLiveStatus("live"); });
+      es.addEventListener("update", () => { if (live) { setLiveStatus("live"); schedulePoll(); } });
+      es.onerror = () => { if (live) setLiveStatus("reconnecting"); };
+    } else {
+      setLiveStatus("polling");
+    }
+    const fallback = setInterval(poll, 12000);
+    return () => {
+      live = false;
+      clearInterval(fallback);
+      clearTimeout(pendingTimer);
+      if (es) es.close();
+    };
   },[room,showArchived]);
   useEffect(() => { end.current?.scrollIntoView(); },[active?.id,data.messages?.at(-1)?.id]);
 
@@ -195,8 +228,14 @@ function App() {
 
   return <div className="desk">
     <aside className="sidebar">
-      <h1><span>◉</span> Agent Desk</h1>
-      <button className="primary wide" onClick={openNew}>＋ 新建会话</button>
+      <div className="brand-row">
+        <h1><span>◉</span> Agent Desk</h1>
+        <span className={`live-dot live-${liveStatus}`} title={liveStatus==="live"?"SSE 实时连接":"等待重连"} />
+      </div>
+      <div className="sidebar-actions">
+        <button className="primary wide" onClick={openNew}>＋ 新建会话</button>
+        <button className="wide" onClick={()=>setPanel("diagnostics")}>⚙ Agent 体检</button>
+      </div>
       <input placeholder="搜索会话" value={query} onChange={e=>setQuery(e.target.value)}/>
       <label className="archive-filter"><input type="checkbox" checked={showArchived} onChange={e=>{
         setShowArchived(e.target.checked);switchRoom("");
@@ -228,7 +267,9 @@ function App() {
             const compact=msg.kind==="notice" || msg.kind==="handoff";
             return <article key={msg.id} className={compact?"notice":msg.kind==="user" || msg.kind==="plan"?"mine":""}>
               {!compact && <strong>{msg.author}{msg.meta?.to?.length ? "  →  "+msg.meta.to.join("、"):""}</strong>}
-              <p>{msg.body || (run?.state==="running"?"正在等待回复…":"")}</p>
+              {compact ? <p>{msg.body}</p>
+                : (msg.body ? <MarkdownView text={msg.body} />
+                  : <p>{run?.state==="running"?"正在等待回复…":""}</p>)}
               {run && <button className="quiet" onClick={()=>{setSelected(msg.id);setTab("details");}}>{labels[run.state]} · 执行详情</button>}
               {run?.error && <small className="warning">{run.error}</small>}
               {run && Object.values(run.detail?.approvals || {}).map(a=><div className="approval" key={a.id}>
@@ -258,10 +299,15 @@ function App() {
             onKeyDown={e=>{if(e.ctrlKey && e.key==="Enter"){e.preventDefault();send();}}}/>
           <div className="compose-bottom"><small>Ctrl + Enter 发送</small><button className="primary" onClick={send} disabled={!composer.trim()}>发送</button></div>
         </div>}
-      </> : <div className="welcome"><h2>{showArchived?"没有归档会话":"开始协作"}</h2><button className="primary" onClick={openNew}>新建会话</button></div>}
+      </> : <div className="welcome"><h2>{showArchived?"没有归档会话":"开始协作"}</h2>
+        <p>首次使用建议先运行 Agent 体检，确认各平台 CLI 与登录状态。</p>
+        <div className="buttons welcome-actions">
+          <button className="primary" onClick={openNew}>新建会话</button>
+          <button onClick={()=>setPanel("diagnostics")}>Agent 体检</button>
+        </div></div>}
     </main>
     <aside className="side-panel">
-      <div className="tabs">{[["tasks","任务"],["notes","记忆"],["details","记录"]].map(([key,name])=>
+      <div className="tabs">{[["tasks","任务"],["notes","记忆"],["details","记录"],["terminal","终端"]].map(([key,name])=>
         <button key={key} className={tab===key?"active":""} onClick={()=>setTab(key)}>{name}</button>)}</div>
       {active && tab==="tasks" && <>
         <h3>当前计划</h3>
@@ -325,6 +371,7 @@ function App() {
         })}
         <div className="settings-links">
           <button onClick={()=>{setChecks(JSON.stringify(data.checks || [],null,2));setPanel("checks");}}>验收规则</button>
+          <button onClick={()=>{setSetupCmd(data.setupCommand || "");setPanel("setup-cmd");}}>工作树初始化</button>
           {data.planWorktree && <button onClick={()=>setPanel("plan-worktree")}>查看收拢成果</button>}
           <button onClick={()=>{setBudget({rounds:data.budget?.rounds || 0,tokens:data.budget?.tokens || 0});setPanel("budget");}}>任务预算</button>
           {members.length>1 && <button onClick={()=>{setDiscussion("");setPanel("discussion");}}>成员讨论</button>}
@@ -342,10 +389,11 @@ function App() {
         {(data.messages || []).filter(m=>m.id===selected && m.run).map(m=><div className="run-details" key={m.id}>
           <h3>{m.author}的执行记录</h3>
           {Object.values(m.run.detail?.commands || {}).map(c=><pre key={c.id}>{c.name}{"\n"}{c.output}</pre>)}
-          {m.run.detail?.diff && <pre>{m.run.detail.diff}</pre>}
+          {m.run.detail?.diff && <DiffViewer diff={m.run.detail.diff} />}
           {m.run.error && <p className="warning">{m.run.error}</p>}
         </div>)}
       </>}
+      {active && tab==="terminal" && <TerminalTab roomId={active.id} cwd={active.cwd} request={request} />}
     </aside>
     {error && <div className="error" role="alert">{error}<button onClick={()=>setError("")}>关闭</button></div>}
     {panel && <div className="overlay"><section className="modal" role="dialog" aria-modal="true">
@@ -377,22 +425,35 @@ function App() {
         <p>永久删除「{active.name}」的消息、任务和房间记忆。项目文件与各平台原生会话会保留。</p>
         <button className="danger-action" onClick={()=>action({action:"delete_room"})}>永久删除</button>
       </>}
+      {panel==="diagnostics" && <DiagnosticsModal request={request} action={action} onClose={()=>setPanel("")} />}
+      {panel==="setup-cmd" && <>
+        <h2>工作树初始化命令</h2>
+        <p>新建独立 Git 工作树时自动执行一次（例如安装依赖或复制 .env），留空表示不执行。</p>
+        <input value={setupCmd} placeholder="例如：npm ci 或 copy ..\.env .env" onChange={e=>setSetupCmd(e.target.value)} />
+        <div className="buttons">
+          <button className="primary" onClick={async()=>{if(await action({action:"setup_command",command:setupCmd})) setPanel("");}}>保存</button>
+        </div>
+      </>}
       {panel==="plan-worktree" && data.planWorktree && <>
         <h2>收拢成果</h2>
         <p>目标分支 {data.planWorktree.base_branch} · 基线 {data.planWorktree.base?.slice(0,8)}</p>
         {data.verifier?.error && <p className="warning">{data.verifier.error}</p>}
         {data.reviewVerdict && <p className={data.planRejected?"warning":""}>验收结论：{data.reviewVerdict}</p>}
-        {data.planRejected && data.reviewFeedback && <div className="worktree-diff"><pre>{data.reviewFeedback}</pre></div>}
+        {data.planRejected && data.reviewFeedback && <div className="worktree-diff"><MarkdownView text={data.reviewFeedback} /></div>}
         {data.planTargetStatus && !["ready","applied"].includes(data.planTargetStatus.state) &&
           <p className="warning">{data.planTargetStatus.message}</p>}
-        {data.verifier?.detail?.workspace && <p>{data.verifier.detail.workspace}</p>}
+        {data.verifier?.detail?.workspace && <small className="task-workspace">{data.verifier.detail.workspace}</small>}
         {Object.values(data.verifier?.detail?.commands || {}).length > 0 && <div className="worktree-diff">
           <h3>自动检查回执</h3>
           {Object.values(data.verifier.detail.commands).map(c=><pre key={c.id}>{c.name} (exit {c.exit ?? "-"}){"\n"}{c.output}</pre>)}
         </div>}
-        {data.verifier?.detail?.diff && <div className="worktree-diff"><h3>候选提交差异</h3><pre>{data.verifier.detail.diff}</pre></div>}
+        {data.verifier?.detail?.diff && <div className="worktree-diff"><h3>候选提交差异</h3><DiffViewer diff={data.verifier.detail.diff} /></div>}
         {data.planApplied && <p>已合并 · {data.planApplied}</p>}
         {data.gitJob?.operation==="apply_plan" && data.gitJob.state==="failed" &&
+          <p className="warning">{data.gitJob.error}</p>}
+        {data.gitJob?.operation==="cleanup_plan" && data.gitJob.state==="completed" &&
+          <p>已清理工作树 {data.gitJob.value.removed_worktrees} 个、分支 {data.gitJob.value.removed_branches} 个。</p>}
+        {data.gitJob?.operation==="cleanup_plan" && data.gitJob.state==="failed" &&
           <p className="warning">{data.gitJob.error}</p>}
         <div className="buttons">
           {["failed","interrupted"].includes(data.verifier?.state) && !data.planApplied &&
@@ -403,6 +464,10 @@ function App() {
             </button>}
           {data.planCanApply && !data.planApplied && <button className="primary" disabled={gitBusy || !!active?.archived}
             onClick={()=>setPanel("apply-plan")}>合并已验收成果</button>}
+          {data.planWorktreeInfo?.count > 0 && <button disabled={gitBusy || !!active?.archived}
+            onClick={()=>{if(confirm(`清理本次计划的 ${data.planWorktreeInfo.worktrees.length} 个工作树和 ${data.planWorktreeInfo.branches.length} 个临时分支？`)) runWorktree("cleanup_plan");}}>
+            清理工作树 ({data.planWorktreeInfo.count})
+          </button>}
         </div>
       </>}
       {panel==="apply-plan" && data.planCanApply && <>
@@ -428,16 +493,27 @@ function App() {
           <button className="primary" disabled={gitBusy || pickingFolder || !folder.trim()}
             onClick={()=>runWorktree("create")}>新建工作树会话</button>
         </>}
+        {data.gitRemote?.is_git && <div className="status-card">
+          <strong>当前仓库 · {data.gitRemote.branch || "detached"}</strong>
+          {data.gitRemote.remote_url ? <small className="task-workspace">{data.gitRemote.remote_url}</small>
+            : <small>未配置 origin 远端仓库</small>}
+          <div className="buttons">
+            {data.gitRemote.remote_url && <button disabled={gitBusy} onClick={()=>runWorktree("push")}>推送分支到 origin</button>}
+            {data.gitRemote.pr_url && <a className="btn-link" href={data.gitRemote.pr_url} target="_blank" rel="noreferrer">打开 PR 页面 ↗</a>}
+          </div>
+        </div>}
         {gitBusy && <p role="status">正在执行工作树操作…</p>}
         {data.gitJob?.state==="failed" && <p className="warning">{data.gitJob.error}</p>}
+        {data.gitJob?.state==="completed" && data.gitJob.operation==="push" &&
+          <p>已推送 {data.gitJob.value.branch}{data.gitJob.value.pr_url && <> · <a href={data.gitJob.value.pr_url} target="_blank" rel="noreferrer">创建 PR ↗</a></>}</p>}
         {data.gitJob?.state==="completed" && data.gitJob.operation==="create" &&
           <button onClick={()=>switchRoom(data.gitJob.value)}>打开新工作树会话</button>}
         {data.gitJob?.state==="completed" && ["commit","merge"].includes(data.gitJob.operation) &&
           <p>{data.gitJob.operation==="commit"?"工作树已提交":"已验证并合并"} · {data.gitJob.value}</p>}
         {data.gitJob?.state==="completed" && data.gitJob.operation==="review" && <div className="worktree-diff">
           <h3>暂存与未提交的文件</h3><pre>{data.gitJob.value.status || "工作树干净"}</pre>
-          {data.gitJob.value.uncommitted && <><h3>未提交差异</h3><pre>{data.gitJob.value.uncommitted}</pre></>}
-          {data.gitJob.value.committed && <><h3>相对目标分支的已提交差异</h3><pre>{data.gitJob.value.committed}</pre></>}
+          {data.gitJob.value.uncommitted && <><h3>未提交差异</h3><DiffViewer diff={data.gitJob.value.uncommitted} /></>}
+          {data.gitJob.value.committed && <><h3>相对目标分支的已提交差异</h3><DiffViewer diff={data.gitJob.value.committed} /></>}
         </div>}
       </>}
       {["commit-worktree","merge-worktree"].includes(panel) && data.worktree && <>
@@ -521,7 +597,7 @@ function App() {
         <h2>项目验收规则</h2><textarea value={checks} onChange={e=>setChecks(e.target.value)}/>
         <button className="primary" onClick={async()=>{try{if(await action({action:"checks",checks:JSON.parse(checks)})) setPanel("");}catch(err){setError(err.message);}}}>保存</button>
       </>}
-      <button className="quiet" onClick={()=>{if(panel==="new" && pickingFolder) cancelFolder(); else setPanel("");}}>取消</button>
+      {panel!=="diagnostics" && <button className="quiet" onClick={()=>{if(panel==="new" && pickingFolder) cancelFolder(); else setPanel("");}}>取消</button>}
     </section></div>}
   </div>;
 }
