@@ -209,8 +209,11 @@ export function DiagnosticsModal({request, action, onClose}) {
   const [loading, setLoading] = useState(true);
   const [items, setItems] = useState([]);
   const [acpCmd, setAcpCmd] = useState("");
+  const [cliPaths, setCliPaths] = useState({});
+  const [editing, setEditing] = useState({});
   const [err, setErr] = useState("");
   const [saving, setSaving] = useState(false);
+  const configurable = new Set(["codex", "claude", "deepseek", "trae", "antigravity"]);
 
   async function load() {
     setLoading(true);
@@ -219,6 +222,7 @@ export function DiagnosticsModal({request, action, onClose}) {
       const res = await request("/api/diagnostics");
       setItems(res.agents || []);
       setAcpCmd(res.acpCommand || "");
+      setCliPaths(res.cliPaths || {});
     } catch (e) {
       setErr(e.message);
     } finally {
@@ -236,25 +240,44 @@ export function DiagnosticsModal({request, action, onClose}) {
     setSaving(false);
   }
 
+  async function savePath(provider) {
+    setSaving(true);
+    if (await action({action: "cli_path", provider, path: cliPaths[provider] || ""})) {
+      setEditing(cur => ({...cur, [provider]: false}));
+      await load();
+    }
+    setSaving(false);
+  }
+
   const readyCount = items.filter(i => i.ready).length;
   return <>
     <h2>Agent 环境体检</h2>
     <p>检测本机已接入的 Agent CLI、桌面桥接与就绪状态（当前就绪 {readyCount}/{items.length || 7}）。</p>
     {err && <p className="warning">{err}</p>}
     {loading ? <small role="status">正在检测本机 Agent 环境…</small> : <div className="diag-list">
-      {items.map(item => <div key={item.provider} className={`diag-item ${item.ready ? "diag-ok" : "diag-warn"}`}>
-        <div className="diag-row">
-          <strong>{item.label}</strong>
-          <span className={`badge ${item.ready ? "badge-ok" : "badge-warn"}`}>{item.status}</span>
-        </div>
-        {item.binary && <small className="task-workspace">{item.binary}</small>}
-        {item.hint && <small>{item.hint}</small>}
-        {item.can_login && <div className="buttons">
-          <button type="button" className="quiet" onClick={() => action({action: "provider_login", provider: item.provider})}>
-            打开登录终端
-          </button>
-        </div>}
-      </div>)}
+      {items.map(item => {
+        const canConfig = configurable.has(item.provider);
+        const showInput = canConfig && (!item.installed || editing[item.provider]);
+        return <div key={item.provider} className={`diag-item ${item.ready ? "diag-ok" : "diag-warn"}`}>
+          <div className="diag-row">
+            <strong>{item.label}</strong>
+            <span className={`badge ${item.ready ? "badge-ok" : "badge-warn"}`}>{item.status}</span>
+          </div>
+          {item.binary && <small className="task-workspace">{item.binary}</small>}
+          {item.hint && <small>{item.hint}</small>}
+          <div className="buttons">
+            {item.can_login && <button type="button" className="quiet"
+              onClick={() => action({action: "provider_login", provider: item.provider})}>打开登录终端</button>}
+            {canConfig && !showInput && <button type="button" className="quiet"
+              onClick={() => setEditing(cur => ({...cur, [item.provider]: true}))}>自定义 CLI 路径</button>}
+          </div>
+          {showInput && <div className="folder-field">
+            <input value={cliPaths[item.provider] || ""} placeholder="输入可执行文件完整路径（留空恢复自动检测）"
+              onChange={e => setCliPaths(cur => ({...cur, [item.provider]: e.target.value}))} />
+            <button type="button" disabled={saving} onClick={() => savePath(item.provider)}>保存路径</button>
+          </div>}
+        </div>;
+      })}
     </div>}
     <label>通用 ACP 启动命令（可选）
       <input value={acpCmd} placeholder="例如：opencode acp 或自定义 ACP CLI 命令"

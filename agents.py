@@ -30,8 +30,8 @@ PROVIDERS = {
 TIMEOUT = 1800
 
 
-def codex_command():
-    candidate = os.environ.get("AGENT_DESK_CODEX")
+def codex_command(settings=None):
+    candidate = ((settings or {}).get("cli_path:codex") or os.environ.get("AGENT_DESK_CODEX") or "").strip()
     if candidate:
         return [candidate]
     roaming = Path(os.environ.get("APPDATA") or Path.home() / "AppData/Roaming")
@@ -54,8 +54,8 @@ def codex_command():
     raise RuntimeError("找不到 Codex。请安装 Codex CLI，或设置 AGENT_DESK_CODEX 为 codex.exe 的路径。")
 
 
-def dsh_command():
-    configured = os.environ.get("AGENT_DESK_DSH")
+def dsh_command(settings=None):
+    configured = ((settings or {}).get("cli_path:deepseek") or os.environ.get("AGENT_DESK_DSH") or "").strip()
     guesses = [Path(configured)] if configured else [
         Path.home() / "deepseek/DeepSeek Harness.exe",
         Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/DeepSeek Harness/DeepSeek Harness.exe",
@@ -152,7 +152,7 @@ def _err(value):
 
 
 def start_codex_server(cwd, settings):
-    args = codex_command()
+    args = codex_command(settings)
     mode = settings.get("codex_windows_sandbox", "unelevated")
     if os.name == "nt" and mode in ("elevated", "unelevated"):
         args += ["-c", f'windows.sandbox="{mode}"']
@@ -381,7 +381,7 @@ class DeepSeek:
                 "config": {"provider": route, "model": job["model"] or "deepseek-flash"},
             })
             overlay.write_text(json.dumps(patches), encoding="utf-8")
-            process = Process(dsh_command() + ["--profile", "headless", "--patch", str(overlay), *args, "-"], job["cwd"], env)
+            process = Process(dsh_command(job.get("settings")) + ["--profile", "headless", "--patch", str(overlay), *args, "-"], job["cwd"], env)
         except Exception:
             overlay_dir.cleanup()
             raise
@@ -874,7 +874,7 @@ class WorkBuddy:
             proc.close()
 
 
-def native_cli(provider):
+def native_cli(provider, settings=None):
     if provider == "trae":
         name, variable = "traecli", "AGENT_DESK_TRAE"
         locations = [
@@ -885,7 +885,8 @@ def native_cli(provider):
         locations = [
             Path(os.getenv("LOCALAPPDATA", "")) / "agy/bin/agy.exe",
         ]
-    override = os.getenv(variable)
+    custom = ((settings or {}).get(f"cli_path:{provider}") or "").strip()
+    override = custom or os.getenv(variable)
     if override:
         locations.insert(0, Path(override))
     for path in locations:
@@ -894,24 +895,24 @@ def native_cli(provider):
     binary = shutil.which(name + ".exe") or shutil.which(name)
     if binary:
         return binary
-    raise RuntimeError(f"找不到 {PROVIDERS[provider]} 官方 CLI。请安装或通过 {variable} 指定路径。")
+    raise RuntimeError(f"找不到 {PROVIDERS[provider]} 官方 CLI。请在「Agent 体检」中指定路径，或设置环境变量 {variable}。")
 
 
-def login_native_cli(provider, cwd):
+def login_native_cli(provider, cwd, settings=None):
     if provider == "claude":
-        login_claude(cwd)
+        login_claude(cwd, settings)
         return
     if provider == "workbuddy":
         login_workbuddy()
         return
-    command = [native_cli(provider)]
+    command = [native_cli(provider, settings)]
     if provider == "trae":
         command.append("login")
     subprocess.Popen(command, cwd=cwd, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
 
-def claude_command():
-    candidate = (os.environ.get("AGENT_DESK_CLAUDE") or "").strip()
+def claude_command(settings=None):
+    candidate = ((settings or {}).get("cli_path:claude") or os.environ.get("AGENT_DESK_CLAUDE") or "").strip()
     if candidate:
         return [candidate]
     binary = shutil.which("claude.exe") or shutil.which("claude")
@@ -926,12 +927,12 @@ def claude_command():
         if path.is_file():
             return [str(path)]
     raise RuntimeError(
-        "找不到 Claude Code CLI。请安装 Claude Code（npm install -g @anthropic-ai/claude-code），或设置 AGENT_DESK_CLAUDE 指定路径。"
+        "找不到 Claude Code CLI。请安装 Claude Code（npm install -g @anthropic-ai/claude-code），或在「Agent 体检」中指定路径。"
     )
 
 
-def login_claude(cwd=None):
-    subprocess.Popen([*claude_command(), "/login"], cwd=cwd or Path.home(),
+def login_claude(cwd=None, settings=None):
+    subprocess.Popen([*claude_command(settings), "/login"], cwd=cwd or Path.home(),
                      creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
 
 
@@ -947,7 +948,7 @@ class ClaudeCode:
             perm_mode = "bypassPermissions"
         else:
             perm_mode = "acceptEdits"
-        cmd = [*claude_command(), "-p", "--verbose", "--output-format", "stream-json",
+        cmd = [*claude_command(job.get("settings")), "-p", "--verbose", "--output-format", "stream-json",
                "--permission-mode", perm_mode]
         if job.get("native_id"):
             cmd.extend(["--resume", job["native_id"]])
@@ -1228,14 +1229,14 @@ class Trae(Codex):
 
     @staticmethod
     def open_server(cwd, settings):
-        return Process([native_cli("trae"), "app-server", "--listen", "stdio://"], cwd)
+        return Process([native_cli("trae", settings), "app-server", "--listen", "stdio://"], cwd)
 
 
 class Antigravity:
     @staticmethod
     def run(job, emit, control):
         mode = "plan" if job["mode"] == "read-only" else "accept-edits"
-        command = [native_cli("antigravity"), "--mode", mode, "--sandbox", "--disable-slash-commands",
+        command = [native_cli("antigravity", job.get("settings")), "--mode", mode, "--sandbox", "--disable-slash-commands",
                    "--input-format", "stream-json", "--output-format", "stream-json",
                    "--settings", json.dumps({"toolPermission": "request-review", "allowNonWorkspaceAccess": False})]
         if job.get("model"):
@@ -1315,14 +1316,14 @@ class Antigravity:
 
 def _probe_binary(provider, settings):
     if provider == "codex":
-        return codex_command()[0]
+        return codex_command(settings)[0]
     if provider == "claude":
-        return claude_command()[0]
+        return claude_command(settings)[0]
     if provider == "workbuddy":
         cmd = workbuddy_command()
         return cmd[1] if len(cmd) > 1 else cmd[0]
     if provider in ("trae", "antigravity"):
-        return native_cli(provider)
+        return native_cli(provider, settings)
     raise RuntimeError("未知提供商。")
 
 
@@ -1339,7 +1340,7 @@ def diagnose_agents(settings=None):
         label = PROVIDERS[provider]
         if provider == "deepseek":
             try:
-                dsh_bin = dsh_command()[0]
+                dsh_bin = dsh_command(settings)[0]
                 dsh_err = ""
             except RuntimeError as exc:
                 dsh_bin = ""

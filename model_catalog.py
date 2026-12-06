@@ -110,9 +110,9 @@ def _workbuddy_models(cwd):
     return [{"value": value, "label": value} for value in values if re.fullmatch(r"[\w./:-]+", value)]
 
 
-def _antigravity_models(cwd):
+def _antigravity_models(cwd, settings=None):
     try:
-        result = subprocess.run([agents.native_cli("antigravity"), "models"], cwd=cwd, stdin=subprocess.DEVNULL,
+        result = subprocess.run([agents.native_cli("antigravity", settings), "models"], cwd=cwd, stdin=subprocess.DEVNULL,
                                 capture_output=True, encoding="utf-8", errors="replace", timeout=20,
                                 creationflags=agents.HIDE)
     except subprocess.TimeoutExpired as exc:
@@ -132,8 +132,8 @@ def _antigravity_models(cwd):
     return options
 
 
-def _claude_models():
-    agents.claude_command()
+def _claude_models(settings=None):
+    agents.claude_command(settings)
     return [dict(item) for item in _CLAUDE_MODELS]
 
 
@@ -146,9 +146,9 @@ def discover(provider, connection, cwd, settings):
     if provider in ("codex", "trae"):
         return _app_server_models(cwd, settings, provider), f"{agents.PROVIDERS[provider]} App Server"
     if provider == "claude":
-        return _claude_models(), "Claude Code CLI"
+        return _claude_models(settings), "Claude Code CLI"
     if provider == "antigravity":
-        return _antigravity_models(cwd), "Antigravity CLI"
+        return _antigravity_models(cwd, settings), "Antigravity CLI"
     if provider == "deepseek":
         return _deepseek_models(connection, settings)
     if provider == "workbuddy":
@@ -168,7 +168,8 @@ class Catalog:
         acp = settings.get("acp_command")
         if isinstance(acp, list):
             acp = tuple(acp)
-        key = (provider, connection, str(cwd), settings.get("dsh_route"), settings.get("codex_proxy"), acp)
+        cli_path = settings.get(f"cli_path:{provider}")
+        key = (provider, connection, str(cwd), settings.get("dsh_route"), settings.get("codex_proxy"), acp, cli_path)
         future, started = self.jobs.get(key, (None, 0))
         now = time.monotonic()
         if future is None or (future.done() and (refresh or now - started > 300)):

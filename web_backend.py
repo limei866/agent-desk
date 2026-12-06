@@ -407,11 +407,22 @@ class Service(ThreadingHTTPServer):
                 if provider == "workbuddy":
                     login_workbuddy()
                 elif provider in ("trae", "antigravity", "claude"):
-                    login_native_cli(provider, cwd)
+                    login_native_cli(provider, cwd, store.settings())
                 else:
                     raise ValueError("该平台请在对应客户端完成登录。")
             except RuntimeError as exc:
                 raise ValueError(str(exc)) from exc
+            return {"ok": True}
+        if action == "cli_path":
+            provider = str(data.get("provider") or "").strip()
+            if provider not in ("codex", "claude", "deepseek", "trae", "antigravity"):
+                raise ValueError("不支持为该平台配置自定义 CLI 路径。")
+            path = str(data.get("path") or "").strip()
+            if len(path) > 500:
+                raise ValueError("路径过长。")
+            if path and not Path(path).is_file():
+                raise ValueError(f"找不到指定文件：{path}")
+            store.setting(f"cli_path:{provider}", path)
             return {"ok": True}
         if action == "acp_settings":
             cmd = str(data.get("command") or "").strip()
@@ -469,7 +480,7 @@ class Service(ThreadingHTTPServer):
                     if member["provider"] == "workbuddy":
                         login_workbuddy()
                     elif member["provider"] in ("trae", "antigravity", "claude"):
-                        login_native_cli(member["provider"], room["cwd"])
+                        login_native_cli(member["provider"], room["cwd"], store.settings())
                     else:
                         raise ValueError("请用对应平台的登录入口。")
                 except RuntimeError as exc:
@@ -611,6 +622,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json(200, {
                 "agents": agents.diagnose_agents(settings),
                 "acpCommand": settings.get("acp_command", ""),
+                "cliPaths": {p: settings.get(f"cli_path:{p}", "")
+                             for p in ("codex", "claude", "deepseek", "trae", "antigravity")},
             })
             return
         if url.path == "/api/models":
